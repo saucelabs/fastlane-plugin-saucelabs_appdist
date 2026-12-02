@@ -23,7 +23,6 @@ module Fastlane
       # Mobile App Distribution ignores these. Legacy TestFairy servers still
       # read them, so they stay on the wire and only warn.
       IGNORED_BY_APPDIST = {
-        testers_groups: 'Mobile App Distribution notifies every tester on the project; per-group notify is not available yet.',
         app_description: 'Set the landing page description from the dashboard.',
         metrics: 'Session metrics came from the TestFairy SDK, which Mobile App Distribution does not ship.',
         options: 'Session options came from the TestFairy SDK, which Mobile App Distribution does not ship.',
@@ -337,7 +336,7 @@ module Fastlane
                                        type: Array,
                                        short_option: '-g',
                                        env_name: "FL_SAUCELABS_APPDIST_TESTERS_GROUPS",
-                                       description: "Array of tester groups to be notified. Legacy TestFairy only — Mobile App Distribution notifies every tester on the project",
+                                       description: "Tester groups that get access to this build and its email. Applies only when notify is on",
                                        default_value: []),
           FastlaneCore::ConfigItem.new(key: :metrics,
                                        optional: true,
