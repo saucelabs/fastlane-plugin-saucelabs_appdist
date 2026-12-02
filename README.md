@@ -65,6 +65,7 @@ Every upload then appends a build to the same app, and `/install/my-app-beta` al
 | `team_id` | Team that owns the app. Required when a bundle id exists on several of your teams | `""` |
 | `comment` | Additional release notes | `No comment provided` |
 | `notify` | Send email to testers (`on`/`off`/`1`/`0`) | `off` |
+| `testers_groups` | Tester groups that get access to this build and its email. Applies only when `notify` is on | `[]` |
 | `tags` | Custom tags for builds | `[]` |
 | `metadata` | Key-value pairs stored on the build, returned under `metadata` | `{}` |
 | `folder_name` | Dashboard folder name | `""` |
@@ -81,7 +82,6 @@ Mobile App Distribution ignores the parameters below. Private-cloud instances st
 
 | Key | Description | Default |
 |-----|-------------|---------|
-| `testers_groups` | Tester groups to notify. App Distribution notifies every tester on the project | `[]` |
 | `app_description` | Landing page description. Set it from the App Distribution dashboard instead | `""` |
 | `metrics` | Session metrics recorded by the TestFairy SDK | `[]` |
 | `options` | Session options for the TestFairy SDK | `[]` |

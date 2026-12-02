@@ -243,7 +243,6 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         value = case key
                 when :metrics then [:cpu]
                 when :options then [:shake]
-                when :testers_groups then %w(QA)
                 when :auto_update then 'on'
                 else 'something'
                 end
@@ -251,6 +250,12 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         expect(FastlaneCore::UI).to receive(:important).with(/ignores `#{key}`/)
         action.warn_ignored_params(config(key => value))
       end
+    end
+
+    it 'stays quiet about testers_groups, which App Distribution reads' do
+      expect(FastlaneCore::UI).not_to receive(:important)
+
+      action.warn_ignored_params(config(testers_groups: %w(QA)))
     end
 
     it 'stays quiet when every ignored param is left at its default' do
