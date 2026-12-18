@@ -11,14 +11,39 @@ module Fastlane
 
       # Params whose lane name is also the upload field name.
       PASSTHROUGH_PARAMS = %i[
-        api_key ipa apk symbols_file comment notify custom platform
-        folder_name landing_page_mode app_description
+        api_key ipa apk symbols_file notify custom platform
+        landing_page_mode app_description
       ].freeze
 
       # Params resolved as a pair or expanded into several fields.
       RECONCILED_PARAMS = %i[
         community_token landing_page_slug upload_to_saucelabs sync_to_saucelabs metadata
+        comment release_notes folder_name folder testers_groups build_groups
       ].freeze
+
+      # 2.x name => 3.0 name
+      RENAMED_PARAMS = {
+        comment: :release_notes,
+        folder_name: :folder,
+        testers_groups: :build_groups,
+        community_token: :landing_page_slug
+      }.freeze
+
+      # v3 reads none of these
+      IGNORED_BY_V3 = {
+        metrics: 'Session metrics came from the TestFairy SDK, which Mobile App Distribution does not ship.',
+        options: 'Session options came from the TestFairy SDK, which Mobile App Distribution does not ship.',
+        custom: 'No equivalent.',
+        platform: 'It reads the platform from the uploaded file.'
+      }.freeze
+
+      # every option the v3 upload maps
+      V3_PARAMS = (%i[
+        api_key ipa apk symbols_file team_id notify tags metadata landing_page_mode
+        app_description auto_update sync_to_saucelabs upload_to_saucelabs landing_page_slug
+      ] + RENAMED_PARAMS.keys + RENAMED_PARAMS.values + LOCAL_ONLY_PARAMS + IGNORED_BY_V3.keys).uniq.freeze
+
+      V3_UPLOAD_PATH = '/api/v3/builds/upload'.freeze
 
       # Mobile App Distribution ignores these. Legacy TestFairy servers still
       # read them, so they stay on the wire and only warn.
@@ -33,6 +58,14 @@ module Fastlane
       BINARY_EXTENSIONS = %w(.ipa .apk .aab).freeze
 
       def self.upload_build(upload_url, ipa, options, timeout)
+        post_upload(upload_url, '/api/upload/', ipa, options, timeout)
+      end
+
+      def self.upload_v3(upload_url, path, api_key, options, timeout)
+        post_upload(upload_url, V3_UPLOAD_PATH, path, options, timeout) { |req| req.headers['X-API-Key'] = api_key.to_s }
+      end
+
+      def self.post_upload(upload_url, endpoint, path, options, timeout)
         require 'faraday'
         require 'faraday/follow_redirects'
         require 'faraday/multipart'
@@ -49,7 +82,7 @@ module Fastlane
           builder.adapter(:net_http)
         end
 
-        options[:file] = Faraday::Multipart::FilePart.new(ipa, 'application/octet-stream') if ipa && File.exist?(ipa)
+        options[:file] = Faraday::Multipart::FilePart.new(path, 'application/octet-stream') if path && File.exist?(path)
 
         symbols_file = options.delete(:symbols_file)
         if symbols_file
@@ -59,13 +92,15 @@ module Fastlane
         begin
           connection.post do |req|
             req.options.timeout = timeout
-            req.url("/api/upload/")
+            req.url(endpoint)
+            yield(req) if block_given?
             req.body = options
           end
         rescue Faraday::TimeoutError
           UI.crash!("Uploading build to Sauce Labs App Distribution timed out ⏳")
         end
       end
+      private_class_method :post_upload
 
       def self.run(params)
         UI.success('Starting with ipa upload to Sauce Labs App Distribution...')
@@ -76,16 +111,106 @@ module Fastlane
         # One snapshot, taken before `params.values` back-fills defaults into
         # the same hash it reads from.
         given = provided_keys(params)
-        warn_ignored_params(params, given)
-        client_options = self.client_options(params, given)
+        v3 = v3?(params)
+        if v3
+          upload_options = v3_options(params, given)
+        else
+          warn_ignored_params(params, given)
+          upload_options = client_options(params, given)
+        end
 
         return path if Helper.test?
 
-        response = self.upload_build(params[:upload_url], path, client_options, params[:timeout])
-        UI.user_error!(upload_error_message(response)) unless parse_response(response)
+        response = if v3
+                     upload_v3(params[:upload_url], path, params[:api_key], upload_options, params[:timeout])
+                   else
+                     upload_build(params[:upload_url], path, upload_options, params[:timeout])
+                   end
+        UI.user_error!(upload_error_message(response)) unless parse_response(response, api_v3: v3)
 
+        result = Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE]
         UI.success("Build successfully uploaded to Sauce Labs App Distribution.")
-        UI.success("Response:\n#{JSON.pretty_generate(Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE])}")
+        UI.success("Response:\n#{JSON.pretty_generate(result)}")
+        result
+      end
+
+      def self.v3?(params)
+        params[:api_version].to_s.to_sym == :v3
+      end
+
+      # Build the v3 upload fields: v3 names, sent only when the lane set them.
+      def self.v3_options(params, given = provided_keys(params))
+        unknown = params.all_keys - V3_PARAMS
+        UI.user_error!("Unknown parameter: #{unknown.first}") unless unknown.empty?
+
+        warn_ignored_by_v3(params, given)
+        warn_renamed_params(params, given)
+
+        team_id = params[:team_id].to_s
+        if team_id.empty?
+          UI.user_error!('`team_id` is required by Sauce Labs App Distribution API v3: pass the id of the team that owns the app (`team_id: 42`). ' \
+                         'Use `api_version: :legacy` only for a legacy TestFairy server.')
+        end
+
+        options = { team_id: team_id }
+
+        notes = renamed_value(params, :comment, :release_notes, given).to_s
+        options[:release_notes] = notes.gsub('\n', "\n") unless notes.empty?
+
+        folder = normalized_folder(renamed_value(params, :folder_name, :folder, given))
+        options[:folder] = folder if folder
+
+        tags = Array(params[:tags]).map(&:to_s).map(&:strip).reject(&:empty?)
+        options[:tags] = tags.join(',') unless tags.empty?
+
+        groups = Array(renamed_value(params, :testers_groups, :build_groups, given)).map(&:to_s).map(&:strip).reject(&:empty?)
+        options[:allow_all_testers_to_build] = 'on' if groups.include?('all')
+        groups -= ['all']
+        options[:build_groups] = groups.join(',') unless groups.empty?
+
+        options[:notify] = 'on' if %w[on 1].include?(params[:notify].to_s)
+        options[:sync_to_saucelabs] = 'on' if sync_to_saucelabs(params, given) == 'on'
+
+        slug = landing_page_slug(params, given)
+        options[:landing_page_slug] = slug unless slug.empty?
+        options[:landing_page_mode] = params[:landing_page_mode] if provided?(params, :landing_page_mode, given)
+        options[:app_description] = params[:app_description] unless params[:app_description].to_s.empty?
+        options[:auto_update] = params[:auto_update] if provided?(params, :auto_update, given)
+        options[:symbols_file] = params[:symbols_file] if params[:symbols_file]
+
+        options.merge(metadata_fields(params[:metadata]))
+      end
+
+      # The 2.x name or its 3.0 rename, whichever the lane set
+      def self.renamed_value(params, old_key, new_key, given = provided_keys(params))
+        legacy = provided?(params, old_key, given) ? params[old_key] : nil
+        current = provided?(params, new_key, given) ? params[new_key] : nil
+
+        UI.user_error!("`#{old_key}: #{legacy.inspect}` contradicts `#{new_key}: #{current.inspect}`. Keep `#{new_key}`.") if legacy && current && legacy != current
+
+        current || legacy || params[old_key]
+      end
+
+      def self.warn_renamed_params(params, given = provided_keys(params))
+        RENAMED_PARAMS.each do |old_key, new_key|
+          next unless provided?(params, old_key, given)
+
+          UI.important("`#{old_key}` is deprecated — rename it to `#{new_key}`, the name Sauce Labs App Distribution API v3 uses.")
+        end
+      end
+
+      def self.warn_ignored_by_v3(params, given = provided_keys(params))
+        IGNORED_BY_V3.each do |key, reason|
+          next unless provided?(params, key, given)
+
+          UI.important("Sauce Labs App Distribution API v3 ignores `#{key}`, so it is not sent. #{reason}")
+        end
+      end
+
+      # Same folder clean-up as the v1 upload, so both match the same app
+      def self.normalized_folder(value)
+        folder = value.to_s.split('/').map(&:strip).reject(&:empty?).join('/')
+        folder.empty? ? nil : folder
       end
 
       # Build the upload fields. Every declared option is either mapped here or
@@ -107,7 +232,7 @@ module Fastlane
             # empty one: a server reading its presence as "filter by team"
             # would reject an upload that used to work.
             options[key] = value.to_s unless value.to_s.empty?
-          when :testers_groups, :tags
+          when :tags
             options[key] = Array(value).join(',')
           when :metrics
             options[key] = metrics_to_client(value).join(',')
@@ -127,6 +252,10 @@ module Fastlane
         sync = sync_to_saucelabs(params, given)
         options[:upload_to_saucelabs] = sync
         options[:sync_to_saucelabs] = sync
+
+        options[:comment] = renamed_value(params, :comment, :release_notes, given)
+        options[:folder_name] = renamed_value(params, :folder_name, :folder, given)
+        options[:testers_groups] = Array(renamed_value(params, :testers_groups, :build_groups, given)).join(',')
 
         options.merge(metadata_fields(params[:metadata]))
       end
@@ -238,17 +367,21 @@ module Fastlane
         body = response.body
         Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR] = body
 
-        if body.is_a?(Hash) && body['code']
-          "Sauce Labs App Distribution upload failed with code #{body['code']}: #{body['message'] || '(no message)'}"
-        else
-          "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{body.inspect}"
+        if body.is_a?(Hash)
+          # v1 {code, message}; v3 {error, error_code}, {error, message} or {error}
+          code = body['code'] || body['error_code'] || (body['message'] && body['error'])
+          message = body['message'] || body['error']
+          return "Sauce Labs App Distribution upload failed with code #{code}: #{message || '(no message)'}" if code
+          return "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{message}" if message
         end
+
+        "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{body.inspect}"
       end
 
-      def self.parse_response(response)
+      def self.parse_response(response, api_v3: false)
         return false unless response.body.is_a?(Hash) && response.body['status'] == 'ok'
 
-        Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE] = response.body
+        Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE] = api_v3 ? with_legacy_keys(response.body) : response.body
         # A retry that succeeds must not leave the earlier failure's envelope
         # behind for a later reader to mistake for this upload's result.
         Actions.lane_context.delete(SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR)
@@ -256,6 +389,94 @@ module Fastlane
         true
       end
       private_class_method :parse_response
+
+      V3_PLATFORM_LABELS = { 'ios' => 'iOS', 'android' => 'Android', 'other' => 'File' }.freeze
+
+      # 2.x response key => where the API v3 response keeps it
+      LEGACY_RESPONSE_KEYS = {
+        'build_id' => 'build.id', 'project_id' => 'build.project_id', 'team_id' => 'build.team_id',
+        'app_name' => 'build.appName', 'app_version' => 'build.version', 'file_size' => 'build.file_size',
+        'platform' => 'build.platform', 'tags' => 'build.tags', 'metadata' => 'build.metadata',
+        'landing_page_mode' => 'build.landing_page_mode', 'app_description' => 'build.app_description',
+        'community_token' => 'build.landing_page_slug', 'landing_page_url' => 'build.landing_page_url',
+        'download_page_url' => 'build.landing_page_url', 'build_specific_landing_page_url' => 'build.install_url',
+        'build_url' => nil, 'invite_testers_url' => nil, 'app_url' => nil, 'icon_url' => nil
+      }.freeze
+
+      # response hash that warns once per deprecated 2.x key a lane reads
+      class LegacyResponse < Hash
+        def self.wrap(hash)
+          new.merge!(hash)
+        end
+
+        def [](key)
+          warn_deprecated(key)
+          super
+        end
+
+        def fetch(key, *args, &block)
+          warn_deprecated(key)
+          super
+        end
+
+        def dig(key, *rest)
+          warn_deprecated(key)
+          super
+        end
+
+        private
+
+        def warn_deprecated(key)
+          name = key.to_s
+          return unless LEGACY_RESPONSE_KEYS.key?(name)
+
+          @warned ||= {}
+          return if @warned[name]
+
+          @warned[name] = true
+          replacement = LEGACY_RESPONSE_KEYS[name]
+          if replacement
+            UI.important("Response key `#{name}` is deprecated — read `#{replacement}` instead.")
+          else
+            UI.important("Response key `#{name}` is deprecated and has no API v3 equivalent; it is rebuilt from `build.install_url`.")
+          end
+        end
+      end
+
+      # The v3 response plus the 2.x top-level keys rebuilt from it
+      def self.with_legacy_keys(body)
+        build = body['build']
+        return body unless build.is_a?(Hash)
+
+        install_url = build['install_url'].to_s
+        host = install_url[%r{\Ahttps?://[^/]+}]
+        project_url = host && build['project_id'] ? "#{host}/projects/#{build['project_id']}" : nil
+        # slug install URLs carry no build token
+        token_url = install_url.match?(%r{/install/[0-9a-f]{32}\z}) ? install_url : nil
+        landing_url = build['landing_page_url'].to_s
+
+        LegacyResponse.wrap(
+          'build_id' => build['id']&.to_s,
+          'project_id' => build['project_id']&.to_s,
+          'team_id' => build['team_id']&.to_s,
+          'app_name' => build['appName'] || build['package_name'],
+          'app_version' => build['version'],
+          'file_size' => build['file_size'],
+          'build_url' => project_url,
+          'download_page_url' => landing_url,
+          'app_url' => token_url && "#{token_url}/download",
+          'invite_testers_url' => project_url,
+          'icon_url' => token_url && "#{token_url}/icon",
+          'platform' => V3_PLATFORM_LABELS.fetch(build['platform'].to_s, 'Android'),
+          'tags' => build['tags'] || [],
+          'metadata' => build['metadata'] || {},
+          'landing_page_url' => landing_url,
+          'build_specific_landing_page_url' => install_url,
+          'landing_page_mode' => build['landing_page_mode'],
+          'community_token' => build['landing_page_slug'].to_s,
+          'app_description' => build['app_description'].to_s
+        ).merge!(body)
+      end
 
       def self.description
         'Upload a new build to Sauce Labs App Distribution'
@@ -314,29 +535,32 @@ module Fastlane
                                        optional: true,
                                        type: Symbol,
                                        env_name: "FL_SAUCELABS_APPDIST_API_VERSION",
-                                       description: "Upload transport. This release supports :legacy (the /api/upload endpoint) only; :v3 arrives in plugin 3.x",
-                                       default_value: :legacy,
+                                       description: "Upload API: :v3 (/api/v3/builds/upload) or :legacy (/api/upload, for legacy TestFairy servers)",
+                                       default_value: :v3,
                                        verify_block: proc do |value|
-                                         if value.to_sym == :v3
-                                           UI.user_error!("`api_version: :v3` needs plugin 3.x — this is #{Fastlane::SaucelabsAppdist::VERSION}, which uploads over the legacy /api/upload endpoint")
-                                         end
-                                         UI.user_error!("Unknown api_version `#{value}`. This release supports :legacy only") unless value.to_sym == :legacy
+                                         UI.user_error!("Unknown api_version `#{value}`. Use :v3 or :legacy") unless %i[v3 legacy].include?(value.to_s.to_sym)
                                        end),
           FastlaneCore::ConfigItem.new(key: :team_id,
                                        optional: true,
                                        env_name: "FL_SAUCELABS_APPDIST_TEAM_ID",
                                        skip_type_validation: true,
-                                       description: "Team that owns the app. Pass it when the same bundle id exists on more than one of your teams, otherwise the upload is refused with code 136",
+                                       description: "Team that owns the app. Required with api_version :v3; with :legacy, needed when the same bundle id exists on more than one of your teams",
                                        default_value: '',
                                        verify_block: proc do |value|
                                          UI.user_error!("The team_id must be a number") unless value.to_s.empty? || value.to_s.match?(/\A\d+\z/)
                                        end),
+          FastlaneCore::ConfigItem.new(key: :build_groups,
+                                       optional: true,
+                                       type: Array,
+                                       env_name: 'FL_SAUCELABS_APPDIST_BUILD_GROUPS',
+                                       description: 'Tester groups granted this build. `all` gives every tester of the organization access',
+                                       default_value: []),
           FastlaneCore::ConfigItem.new(key: :testers_groups,
                                        optional: true,
                                        type: Array,
                                        short_option: '-g',
                                        env_name: "FL_SAUCELABS_APPDIST_TESTERS_GROUPS",
-                                       description: "Tester groups that get access to this build and its email. Applies only when notify is on",
+                                       description: "Deprecated name for `build_groups`. With :legacy it applies only when notify is on",
                                        default_value: []),
           FastlaneCore::ConfigItem.new(key: :metrics,
                                        optional: true,
@@ -344,20 +568,25 @@ module Fastlane
                                        env_name: "FL_SAUCELABS_APPDIST_METRICS",
                                        description: "Array of metrics to record (cpu,memory,network,phone_signal,gps,battery,mic,wifi). Legacy TestFairy SDK only",
                                        default_value: []),
+          FastlaneCore::ConfigItem.new(key: :release_notes,
+                                       optional: true,
+                                       env_name: 'FL_SAUCELABS_APPDIST_RELEASE_NOTES',
+                                       description: 'Release notes for this upload, added to email notifications',
+                                       default_value: ''),
           FastlaneCore::ConfigItem.new(key: :comment,
                                        optional: true,
                                        env_name: "FL_SAUCELABS_APPDIST_COMMENT",
-                                       description: "Additional release notes for this upload. This text will be added to email notifications",
+                                       description: "Deprecated name for `release_notes`",
                                        default_value: 'No comment provided'),
           FastlaneCore::ConfigItem.new(key: :auto_update,
                                        optional: true,
                                        env_name: "FL_SAUCELABS_APPDIST_AUTO_UPDATE",
-                                       description: "Allows an easy upgrade of all users to the current version. To enable set to 'on'. Legacy TestFairy only",
+                                       description: "App's Auto-update SDK setting, 'on' or 'off'. Sent with :v3 only when set; account owners and org admins only",
                                        default_value: 'off'),
           FastlaneCore::ConfigItem.new(key: :notify,
                                        optional: true,
                                        env_name: "FL_SAUCELABS_APPDIST_NOTIFY",
-                                       description: "Send email to testers. Can be 'on', 'off', '1' or '0'",
+                                       description: "Email the build's testers. Can be 'on', 'off', '1' or '0'",
                                        default_value: 'off',
                                        verify_block: proc do |value|
                                          UI.user_error!("The notify flag can only be on, off, 1 or 0 — any other value silently notifies nobody") unless %w(on off 1 0).include?(value.to_s)
@@ -390,15 +619,20 @@ module Fastlane
                                        env_name: "FL_SAUCELABS_APPDIST_METADATA",
                                        description: "Arbitrary key-value pairs to store on the build. Each pair is sent as a metadata_<key> field and comes back under `metadata` in the response",
                                        default_value: {}),
+          FastlaneCore::ConfigItem.new(key: :folder,
+                                       optional: true,
+                                       env_name: 'FL_SAUCELABS_APPDIST_FOLDER',
+                                       description: 'Dashboard folder of the app. Part of how an upload finds its app: keep it the same on every upload',
+                                       default_value: ''),
           FastlaneCore::ConfigItem.new(key: :folder_name,
                                        optional: true,
                                        env_name: "FL_SAUCELABS_APPDIST_FOLDER_NAME",
-                                       description: "Name of the dashboard folder that contains this app",
+                                       description: "Deprecated name for `folder`",
                                        default_value: ''),
           FastlaneCore::ConfigItem.new(key: :landing_page_mode,
                                        optional: true,
                                        env_name: "FL_SAUCELABS_APPDIST_LANDING_PAGE_MODE",
-                                       description: "Visibility of build landing after upload. Can be 'open' or 'closed'",
+                                       description: "Visibility of the landing page, 'open' or 'closed'. With :v3 it is sent only when set, so the page keeps its current mode",
                                        default_value: 'open',
                                        verify_block: proc do |value|
                                          UI.user_error!("The landing page mode can only be open or closed") unless %w(open closed).include?(value)
@@ -433,12 +667,12 @@ module Fastlane
           FastlaneCore::ConfigItem.new(key: :community_token,
                                        optional: true,
                                        env_name: "FL_SAUCELABS_APPDIST_COMMUNITY_TOKEN",
-                                       description: "Legacy name for `landing_page_slug`",
+                                       description: "Deprecated name for `landing_page_slug`",
                                        default_value: ''),
           FastlaneCore::ConfigItem.new(key: :app_description,
                                        optional: true,
                                        env_name: "FL_SAUCELABS_APPDIST_APP_DESCRIPTION",
-                                       description: "Description text for the landing page. Legacy TestFairy only — Mobile App Distribution never writes it",
+                                       description: "Description shown on the app's install page. Blank leaves the current one",
                                        default_value: '')
         ]
       end
@@ -448,20 +682,22 @@ module Fastlane
           'saucelabs_appdist(
             api_key: "...",
             ipa: "./ipa_file.ipa",
-            comment: "Build #{lane_context[SharedValues::BUILD_NUMBER]}",
+            team_id: 42,
+            release_notes: "Build #{lane_context[SharedValues::BUILD_NUMBER]}",
           )',
           'saucelabs_appdist(
             api_key: "...",
             apk: "../build/app/outputs/apk/qa/release/app-qa-release.apk",
-            comment: "Build #{lane_context[SharedValues::BUILD_NUMBER]}",
+            team_id: 42,
+            release_notes: "Build #{lane_context[SharedValues::BUILD_NUMBER]}",
            )',
-          '# Same bundle id on several teams: name the team so every upload
-          # appends to the same app instead of forking a new one.
-          saucelabs_appdist(
+          'saucelabs_appdist(
             api_key: "...",
             ipa: "./ipa_file.ipa",
             team_id: 42,
             landing_page_slug: "my-app-beta",
+            build_groups: ["QA"],
+            notify: "on",
             metadata: { branch: "main", ci_build: "1234" },
           )'
         ]
@@ -473,9 +709,13 @@ module Fastlane
 
       def self.output
         [
-          ['SAUCELABS_APPDIST_UPLOAD_RESPONSE', 'Full response from the upload API'],
-          ['SAUCELABS_APPDIST_UPLOAD_ERROR', 'Full error envelope (status, code, message) from a failed upload']
+          ['SAUCELABS_APPDIST_UPLOAD_RESPONSE', 'Full response from the upload API; with :v3 also the 2.x top-level keys rebuilt from it'],
+          ['SAUCELABS_APPDIST_UPLOAD_ERROR', 'Full error envelope from a failed upload, as the API sent it']
         ]
+      end
+
+      def self.return_value
+        'The upload response, the same hash as SAUCELABS_APPDIST_UPLOAD_RESPONSE'
       end
 
       def self.authors

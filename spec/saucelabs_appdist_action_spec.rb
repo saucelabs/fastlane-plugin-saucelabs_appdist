@@ -24,7 +24,7 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
   describe '#run' do
     it 'returns the ipa path in test mode' do
       result = Fastlane::FastFile.new.parse("lane :test do
-        saucelabs_appdist(api_key: 'abc123', ipa: '#{@tmp_ipa}')
+        saucelabs_appdist(api_key: 'abc123', ipa: '#{@tmp_ipa}', team_id: 42)
       end").runner.execute(:test)
 
       expect(result).to eq(@tmp_ipa)
@@ -35,7 +35,7 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
       File.write(tmp_apk, 'dummy apk content')
 
       result = Fastlane::FastFile.new.parse("lane :test do
-        saucelabs_appdist(api_key: 'abc123', apk: '#{tmp_apk}')
+        saucelabs_appdist(api_key: 'abc123', apk: '#{tmp_apk}', team_id: 42)
       end").runner.execute(:test)
 
       expect(result).to eq(tmp_apk)
@@ -369,14 +369,274 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         .to raise_error(FastlaneCore::Interface::FastlaneError, /team_id must be a number/)
     end
 
-    it 'points api_version :v3 at plugin 3.x' do
-      expect { config(api_version: :v3) }
-        .to raise_error(FastlaneCore::Interface::FastlaneError, /needs plugin 3\.x/)
+    it 'defaults api_version to :v3' do
+      expect(action.available_options.find { |o| o.key == :api_version }.default_value).to eq(:v3)
+    end
+
+    it 'accepts :legacy and :v3' do
+      %i[legacy v3].each { |value| expect { config(api_version: value) }.not_to raise_error }
     end
 
     it 'rejects an unknown api_version' do
       expect { config(api_version: :v9) }
-        .to raise_error(FastlaneCore::Interface::FastlaneError, /supports :legacy only/)
+        .to raise_error(FastlaneCore::Interface::FastlaneError, /Use :v3 or :legacy/)
+    end
+  end
+
+  describe 'api_version :v3' do
+    def v3_fields(values = {})
+      action.v3_options(config({ team_id: 42 }.merge(values)))
+    end
+
+    let(:legacy_field_names) { %i[comment folder_name testers_groups community_token upload_to_saucelabs api_key] + ['auto-update'] }
+
+    describe '#run' do
+      it 'refuses to upload without team_id' do
+        expect do
+          Fastlane::FastFile.new.parse("lane :test do
+            saucelabs_appdist(api_key: 'abc123', ipa: '#{@tmp_ipa}')
+          end").runner.execute(:test)
+        end.to raise_error(FastlaneCore::Interface::FastlaneError, /`team_id` is required/)
+      end
+
+      it 'still uploads without team_id on :legacy' do
+        result = Fastlane::FastFile.new.parse("lane :test do
+          saucelabs_appdist(api_key: 'abc123', ipa: '#{@tmp_ipa}', api_version: :legacy)
+        end").runner.execute(:test)
+
+        expect(result).to eq(@tmp_ipa)
+      end
+
+      it 'returns the response and keeps it in lane_context' do
+        allow(Fastlane::Helper).to receive(:test?).and_return(false)
+        allow(action).to receive(:upload_v3).and_return(double(status: 201, body: { 'status' => 'ok', 'build' => { 'id' => 7 } }))
+
+        result = action.run(config(team_id: 42))
+
+        expect(result['build_id']).to eq('7')
+        expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE]).to eq(result)
+      end
+
+      it 'raises the v3 error code and message' do
+        allow(Fastlane::Helper).to receive(:test?).and_return(false)
+        body = { 'error' => 'conflict', 'message' => 'A build with this version and version code already exists.', 'existing_build_id' => 9 }
+        allow(action).to receive(:upload_v3).and_return(double(status: 409, body: body))
+
+        expect { action.run(config(team_id: 42)) }
+          .to raise_error(FastlaneCore::Interface::FastlaneError, /code conflict: A build with this version/)
+        expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]).to eq(body)
+      end
+    end
+
+    describe '#v3_options' do
+      it 'maps every declared option' do
+        expect { v3_fields }.not_to raise_error
+      end
+
+      it 'refuses an option it has no mapping for' do
+        unmapped = FastlaneCore::ConfigItem.new(key: :not_mapped_anywhere, optional: true, default_value: 'x')
+        params = FastlaneCore::Configuration.create(action.available_options + [unmapped], { api_key: 'abc123', ipa: @tmp_ipa, team_id: 42 })
+
+        expect { action.v3_options(params) }
+          .to raise_error(FastlaneCore::Interface::FastlaneError, /Unknown parameter: not_mapped_anywhere/)
+      end
+
+      it 'sends a bare upload as team_id and the default release notes only' do
+        expect(v3_fields).to eq(team_id: '42', release_notes: 'No comment provided')
+      end
+
+      it 'never sends a 2.x field name, local config or the api key' do
+        allow(FastlaneCore::UI).to receive(:important)
+        result = v3_fields(comment: 'x', folder_name: 'f', testers_groups: %w[QA], community_token: 'my-app-beta',
+                           upload_to_saucelabs: 'on', auto_update: 'on', timeout: 5)
+
+        expect(result.keys).not_to include(*legacy_field_names, :upload_url, :timeout, :api_version)
+      end
+
+      it 'requires team_id' do
+        expect { action.v3_options(config) }.to raise_error(FastlaneCore::Interface::FastlaneError, /`team_id` is required/)
+      end
+
+      describe 'renamed params' do
+        it 'sends release_notes, turning a literal \n into a line break' do
+          expect(v3_fields(release_notes: 'one\ntwo')[:release_notes]).to eq("one\ntwo")
+        end
+
+        it 'warns about each 2.x name and still applies its value' do
+          {
+            comment: ['notes', :release_notes, 'notes'],
+            folder_name: ['ios', :folder, 'ios'],
+            testers_groups: [%w[QA], :build_groups, 'QA'],
+            community_token: ['my-app-beta', :landing_page_slug, 'my-app-beta']
+          }.each do |old_key, (value, new_key, sent)|
+            expect(FastlaneCore::UI).to receive(:important).with(/`#{old_key}` is deprecated — rename it to `#{new_key}`/)
+            expect(v3_fields(old_key => value)[new_key]).to eq(sent)
+          end
+        end
+
+        it 'stays quiet when the 3.0 names are used' do
+          expect(FastlaneCore::UI).not_to receive(:important)
+
+          v3_fields(release_notes: 'n', folder: 'ios', build_groups: %w[QA], landing_page_slug: 'my-app-beta', sync_to_saucelabs: 'on')
+        end
+
+        it 'refuses an old and a new name that disagree' do
+          allow(FastlaneCore::UI).to receive(:important)
+
+          expect { v3_fields(comment: 'old', release_notes: 'new') }
+            .to raise_error(FastlaneCore::Interface::FastlaneError, /contradicts `release_notes/)
+        end
+      end
+
+      it 'cleans the folder up like the v1 upload does' do
+        expect(v3_fields(folder: ' / ios /  payments / ')[:folder]).to eq('ios/payments')
+        expect(v3_fields(folder: ' / ').keys).not_to include(:folder)
+      end
+
+      describe 'build_groups' do
+        it 'grants the groups whether or not notify is on' do
+          expect(v3_fields(build_groups: %w[QA Beta])).to include(build_groups: 'QA,Beta')
+          expect(v3_fields(build_groups: %w[QA Beta]).keys).not_to include(:notify)
+        end
+
+        it 'turns `all` into the all-testers switch' do
+          expect(v3_fields(build_groups: %w[all QA])).to include(allow_all_testers_to_build: 'on', build_groups: 'QA')
+          expect(v3_fields(build_groups: %w[all]).keys).not_to include(:build_groups)
+        end
+      end
+
+      it 'sends notify only when it is on' do
+        expect(v3_fields(notify: '1')[:notify]).to eq('on')
+        expect(v3_fields(notify: 'off').keys).not_to include(:notify)
+      end
+
+      it 'sends sync_to_saucelabs only when it is on' do
+        expect(v3_fields(sync_to_saucelabs: 'on')[:sync_to_saucelabs]).to eq('on')
+        expect(v3_fields.keys).not_to include(:sync_to_saucelabs)
+      end
+
+      it 'leaves landing_page_mode, auto_update, slug and description off the wire unless set' do
+        expect(v3_fields.keys).not_to include(:landing_page_mode, :auto_update, :landing_page_slug, :app_description)
+        expect(v3_fields(landing_page_mode: 'closed', auto_update: 'off', landing_page_slug: 'my-app-beta', app_description: 'd'))
+          .to include(landing_page_mode: 'closed', auto_update: 'off', landing_page_slug: 'my-app-beta', app_description: 'd')
+      end
+
+      it 'sends tags and metadata' do
+        expect(v3_fields(tags: %w[qa nightly], metadata: { branch: 'main' })).to include(tags: 'qa,nightly', 'metadata_branch' => 'main')
+      end
+
+      it 'warns about the params v3 ignores and leaves them off the wire' do
+        action::IGNORED_BY_V3.each_key do |key|
+          value = { metrics: [:cpu], options: [:shake] }.fetch(key, 'something')
+
+          expect(FastlaneCore::UI).to receive(:important).with(/API v3 ignores `#{key}`/)
+          expect(v3_fields(key => value).keys).not_to include(key)
+        end
+      end
+    end
+
+    describe '#client_options with the 3.0 names on :legacy' do
+      it 'sends them under the 2.x field names' do
+        result = fields(release_notes: 'n', folder: 'ios', build_groups: %w[QA Beta])
+
+        expect(result).to include(comment: 'n', folder_name: 'ios', testers_groups: 'QA,Beta')
+        expect(result.keys).not_to include(:release_notes, :folder, :build_groups)
+      end
+    end
+
+    describe '#upload_v3' do
+      it 'posts to /api/v3/builds/upload with the key in X-API-Key, not in the body' do
+        posted = nil
+        allow(Faraday).to receive(:new).and_wrap_original do |original, *args, &block|
+          connection = original.call(*args, &block)
+          allow(connection).to receive(:post) do |&request|
+            posted = connection.build_request(:post, &request)
+            double(status: 201, body: { 'status' => 'ok' })
+          end
+          connection
+        end
+
+        action.upload_v3('https://your-org.testfairy.com', @tmp_ipa, 'abc123', { team_id: '42' }, 30)
+
+        expect(posted.path).to eq('/api/v3/builds/upload')
+        expect(posted.headers['X-API-Key']).to eq('abc123')
+        expect(posted.body.keys).not_to include(:api_key)
+        expect(posted.body[:file]).to be_a(Faraday::Multipart::FilePart)
+      end
+    end
+
+    describe '#upload_error_message' do
+      {
+        { 'error' => 'team_id is required.', 'error_code' => 'team_id_required' } => 'code team_id_required: team_id is required.',
+        { 'error' => 'platform_mismatch', 'message' => 'Wrong platform.' } => 'code platform_mismatch: Wrong platform.',
+        { 'error' => 'Access denied.' } => 'HTTP 403: Access denied.'
+      }.each do |body, expected|
+        it "reads #{body.keys.join(' + ')}" do
+          expect(action.upload_error_message(double(status: 403, body: body))).to end_with(expected)
+        end
+      end
+    end
+
+    describe '#with_legacy_keys' do
+      let(:token) { 'a' * 32 }
+      let(:build) do
+        { 'id' => 7, 'project_id' => 3, 'team_id' => 42, 'appName' => 'Demo', 'version' => '1.0', 'platform' => 'ios',
+          'file_size' => 10, 'tags' => ['qa'], 'metadata' => { 'branch' => 'main' }, 'install_url' => "https://your-org.testfairy.com/install/#{token}",
+          'landing_page_slug' => nil, 'landing_page_url' => nil, 'landing_page_mode' => 'closed', 'app_description' => nil }
+      end
+
+      before { allow(FastlaneCore::UI).to receive(:important) }
+
+      it 'keeps the v3 response and adds the 2.x keys' do
+        body = { 'status' => 'ok', 'build' => build, 'invalid_groups' => [], 'invalid_build_groups' => ['Typo'] }
+
+        expect(action.with_legacy_keys(body)).to include(
+          'status' => 'ok', 'build' => build, 'invalid_build_groups' => ['Typo'],
+          'build_id' => '7', 'project_id' => '3', 'team_id' => '42', 'app_name' => 'Demo', 'app_version' => '1.0', 'platform' => 'iOS',
+          'build_url' => 'https://your-org.testfairy.com/projects/3', 'invite_testers_url' => 'https://your-org.testfairy.com/projects/3',
+          'app_url' => "https://your-org.testfairy.com/install/#{token}/download", 'icon_url' => "https://your-org.testfairy.com/install/#{token}/icon",
+          'build_specific_landing_page_url' => "https://your-org.testfairy.com/install/#{token}",
+          'landing_page_url' => '', 'download_page_url' => '', 'community_token' => '', 'app_description' => '',
+          'tags' => ['qa'], 'metadata' => { 'branch' => 'main' }, 'landing_page_mode' => 'closed'
+        )
+      end
+
+      it 'takes the landing page from the slug and leaves token-only links empty' do
+        slugged = build.merge('install_url' => 'https://your-org.testfairy.com/install/my-app-beta?build=7', 'landing_page_slug' => 'my-app-beta',
+                              'landing_page_url' => 'https://your-org.testfairy.com/install/my-app-beta')
+
+        expect(action.with_legacy_keys('status' => 'ok', 'build' => slugged)).to include(
+          'landing_page_url' => 'https://your-org.testfairy.com/install/my-app-beta', 'download_page_url' => 'https://your-org.testfairy.com/install/my-app-beta',
+          'community_token' => 'my-app-beta', 'build_specific_landing_page_url' => 'https://your-org.testfairy.com/install/my-app-beta?build=7',
+          'app_url' => nil, 'icon_url' => nil
+        )
+      end
+
+      describe 'deprecated 2.x keys' do
+        let(:response) { action.with_legacy_keys('status' => 'ok', 'build' => build) }
+
+        it 'warns once per key a lane reads, naming the v3 field' do
+          expect(FastlaneCore::UI).to receive(:important).with('Response key `build_id` is deprecated — read `build.id` instead.').once
+
+          expect(response['build_id']).to eq('7')
+          expect(response.fetch('build_id')).to eq('7')
+          expect(response.dig(:build_id)).to be_nil
+        end
+
+        it 'says when a key has no v3 equivalent' do
+          expect(FastlaneCore::UI).to receive(:important).with(/`app_url` is deprecated and has no API v3 equivalent/)
+
+          response['app_url']
+        end
+
+        it 'stays quiet for the v3 keys and when the response is printed' do
+          expect(FastlaneCore::UI).not_to receive(:important)
+
+          response['build']['install_url']
+          response['status']
+          JSON.pretty_generate(response)
+        end
+      end
     end
   end
 

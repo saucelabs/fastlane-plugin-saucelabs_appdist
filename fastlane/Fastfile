@@ -1,6 +1,7 @@
 lane :test do
   saucelabs_appdist(
     api_key: "your_api_key",
-    ipa: "./path/to/app.ipa"
+    ipa: "./path/to/app.ipa",
+    team_id: 42
   )
 end
