@@ -18,7 +18,7 @@ module Fastlane
       # Params resolved as a pair or expanded into several fields.
       RECONCILED_PARAMS = %i[
         community_token landing_page_slug upload_to_saucelabs sync_to_saucelabs metadata
-        comment release_notes folder_name folder testers_groups build_groups
+        release_notes folder build_groups
       ].freeze
 
       # 2.x name => 3.0 name
@@ -36,18 +36,18 @@ module Fastlane
       IGNORED_BY_V3 = {
         metrics: METRICS_IGNORED,
         options: OPTIONS_IGNORED,
-        custom: 'No equivalent.',
-        platform: 'It reads the platform from the uploaded file.'
+        custom: 'No equivalent.'
       }.freeze
 
       # every option the v3 upload maps
       V3_PARAMS = (%i[
         api_key ipa apk symbols_file team_id notify tags metadata landing_page_mode
-        app_description auto_update sync_to_saucelabs upload_to_saucelabs landing_page_slug
+        app_description auto_update sync_to_saucelabs upload_to_saucelabs landing_page_slug platform
       ] + RENAMED_PARAMS.keys + RENAMED_PARAMS.values + LOCAL_ONLY_PARAMS + IGNORED_BY_V3.keys).uniq.freeze
 
       V3_UPLOAD_PATH = '/api/v3/builds/upload'.freeze
       V3_API_KEY_HEADER = 'X-API-Key'.freeze
+      API_KEY_HINT = 'Use your own App Distribution API key: a key migrated from TestFairy works only with `api_version: :legacy`.'.freeze
       AUTO_UPDATE_VALUES = %w[on off true false 1 0].freeze
 
       # Mobile App Distribution ignores these. Legacy TestFairy servers still
@@ -68,6 +68,8 @@ module Fastlane
 
       def self.upload_v3(upload_url, path, api_key, options, timeout)
         post_upload(upload_url, V3_UPLOAD_PATH, path, options, timeout) { |req| req.headers[V3_API_KEY_HEADER] = api_key.to_s.strip }
+      rescue Faraday::ParsingError => e
+        UI.user_error!("Sauce Labs App Distribution answered HTTP #{e.response_status || '?'} with a body that is not valid JSON. #{upload_url_hint}")
       end
 
       def self.post_upload(upload_url, endpoint, path, options, timeout)
@@ -192,12 +194,13 @@ module Fastlane
         slug = landing_page_slug(params, given)
         options[:landing_page_slug] = slug unless slug.empty?
         options[:landing_page_mode] = params[:landing_page_mode] if provided?(params, :landing_page_mode, given)
-        options[:app_description] = params[:app_description] unless params[:app_description].to_s.empty?
+        options[:app_description] = params[:app_description] unless params[:app_description].to_s.strip.empty?
         if provided?(params, :auto_update, given)
           UI.user_error!("The auto_update value can only be on or off, not `#{params[:auto_update]}`") unless AUTO_UPDATE_VALUES.include?(params[:auto_update].to_s.downcase)
           options[:auto_update] = params[:auto_update]
         end
         options[:symbols_file] = params[:symbols_file] if params[:symbols_file]
+        options[:platform] = params[:platform] if provided?(params, :platform, given) && !binary_upload?(params)
 
         options.merge(metadata_fields(params[:metadata]))
       end
@@ -237,6 +240,10 @@ module Fastlane
 
           UI.important("Sauce Labs App Distribution API v3 ignores `#{key}`, so it is not sent. #{reason}")
         end
+        if provided?(params, :platform, given) && binary_upload?(params)
+          UI.important('Sauce Labs App Distribution ignores `platform` for .ipa, .apk and .aab uploads: it reads the platform from the file. It applies to .zip uploads only.')
+        end
+        UI.important("`upload_url` uses http://, so the API key is sent unencrypted. Use https://.") if params[:upload_url].to_s.start_with?('http://')
       end
 
       # Same folder clean-up as the v1 upload, so both match the same app
@@ -264,6 +271,12 @@ module Fastlane
             # empty one: a server reading its presence as "filter by team"
             # would reject an upload that used to work.
             options[key] = value.to_s unless value.to_s.empty?
+          when :comment
+            options[key] = renamed_value(params, :comment, :release_notes, given)
+          when :folder_name
+            options[key] = renamed_value(params, :folder_name, :folder, given)
+          when :testers_groups
+            options[key] = Array(renamed_value(params, :testers_groups, :build_groups, given)).join(',')
           when :tags
             options[key] = Array(value).join(',')
           when :metrics
@@ -284,10 +297,6 @@ module Fastlane
         sync = sync_to_saucelabs(params, given)
         options[:upload_to_saucelabs] = sync
         options[:sync_to_saucelabs] = sync
-
-        options[:comment] = renamed_value(params, :comment, :release_notes, given)
-        options[:folder_name] = renamed_value(params, :folder_name, :folder, given)
-        options[:testers_groups] = Array(renamed_value(params, :testers_groups, :build_groups, given)).join(',')
 
         options.merge(metadata_fields(params[:metadata]))
       end
@@ -403,8 +412,10 @@ module Fastlane
           # v1 {code, message}; v3 {error, error_code}, {error, message} or {error}
           code = body['code'] || body['error_code'] || (body['message'] && body['error'])
           message = body['message'] || body['error']
-          return "Sauce Labs App Distribution upload failed with code #{code}: #{message || '(no message)'}" if code
-          return "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{message}" if message
+          Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR] = { 'status' => 'fail', 'code' => code, 'message' => message }.merge(body) if api_v3
+          hint = api_v3 && response.status == 401 ? " #{API_KEY_HINT}" : ''
+          return "Sauce Labs App Distribution upload failed with code #{code}: #{message || '(no message)'}#{hint}" if code
+          return "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{message}#{hint}" if message
         end
 
         return "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{body.inspect}" unless api_v3
@@ -421,6 +432,8 @@ module Fastlane
         return false unless response.body.is_a?(Hash) && response.body['status'] == 'ok'
 
         Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE] = api_v3 ? with_legacy_keys(response.body) : response.body
+        invalid = api_v3 ? Array(response.body['invalid_build_groups']) : []
+        UI.important("No tester group matches #{invalid.map { |name| "`#{name}`" }.join(', ')} in `build_groups`, so nobody got this build through it.") unless invalid.empty?
         # A retry that succeeds must not leave the earlier failure's envelope
         # behind for a later reader to mistake for this upload's result.
         Actions.lane_context.delete(SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR)
@@ -439,7 +452,9 @@ module Fastlane
         'landing_page_mode' => 'build.landing_page_mode', 'app_description' => 'build.app_description',
         'community_token' => 'build.landing_page_slug', 'landing_page_url' => 'build.landing_page_url',
         'download_page_url' => 'build.landing_page_url', 'build_specific_landing_page_url' => 'build.install_url',
-        'build_url' => nil, 'invite_testers_url' => nil, 'app_url' => nil, 'icon_url' => nil
+        'symbols_download_url' => 'build.has_symbols',
+        'build_url' => nil, 'invite_testers_url' => nil, 'app_url' => nil, 'icon_url' => nil,
+        'options' => nil, 'has_testfairy_sdk' => nil, 'attachments' => nil
       }.freeze
 
       # response hash that warns once per deprecated 2.x key a lane reads
@@ -477,7 +492,7 @@ module Fastlane
           if replacement
             UI.important("Response key `#{name}` is deprecated — read `#{replacement}` instead.")
           else
-            UI.important("Response key `#{name}` is deprecated and has no API v3 equivalent; it is rebuilt from `build.install_url`.")
+            UI.important("Response key `#{name}` is deprecated and has no API v3 equivalent.")
           end
         end
       end
@@ -513,7 +528,11 @@ module Fastlane
           'build_specific_landing_page_url' => install_url,
           'landing_page_mode' => build['landing_page_mode'],
           'community_token' => build['landing_page_slug'].to_s,
-          'app_description' => build['app_description'].to_s
+          'app_description' => build['app_description'].to_s,
+          'symbols_download_url' => host && build['has_symbols'] ? "#{host}/api/v3/builds/#{build['id']}/symbols/download" : nil,
+          'options' => '',
+          'has_testfairy_sdk' => false,
+          'attachments' => nil
         ).merge!(body)
       end
 

@@ -57,7 +57,7 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
       allow(FastlaneCore::UI).to receive(:important)
       lane = { api_version: :legacy, team_id: 42, comment: 'notes', folder_name: 'ios / pay', testers_groups: %w[QA Beta], tags: %w[a b],
                metadata: { branch: 'main' }, landing_page_slug: 'my-app-beta', landing_page_mode: 'closed', notify: 'on', sync_to_saucelabs: 'on',
-               app_description: 'd', auto_update: 'on', metrics: [:cpu, :phone_signal], options: [:video_only_wifi], custom: 'c', platform: 'ios' }
+               app_description: 'd', auto_update: 'on', metrics: %i[cpu phone_signal], options: [:video_only_wifi], custom: 'c', platform: 'ios' }
 
       expect(fields(lane).transform_keys(&:to_s)).to eq(
         'api_key' => 'abc123', 'apk' => nil, 'app_description' => 'd', 'auto-update' => 'on', 'comment' => 'notes', 'community_token' => 'my-app-beta',
@@ -65,6 +65,9 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         'metadata_branch' => 'main', 'metrics' => 'cpu,phone-signal', 'notify' => 'on', 'options' => 'video-only-wifi', 'platform' => 'ios',
         'symbols_file' => nil, 'sync_to_saucelabs' => 'on', 'tags' => 'a,b', 'team_id' => '42', 'testers_groups' => 'QA,Beta', 'upload_to_saucelabs' => 'on'
       )
+      expect(fields(lane).keys.map(&:to_s)).to eq(%w[api_key ipa team_id comment folder_name testers_groups tags landing_page_mode notify app_description
+                                                     auto-update metrics options custom platform apk symbols_file community_token landing_page_slug
+                                                     upload_to_saucelabs sync_to_saucelabs metadata_branch])
     end
 
     it 'maps every declared option' do
@@ -413,6 +416,49 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         expect(result).to eq(@tmp_ipa)
       end
 
+      it 'uploads through v3 with the key in the header, never through /api/upload' do
+        allow(Fastlane::Helper).to receive(:test?).and_return(false)
+        expect(action).not_to receive(:upload_build)
+        expect(action).to receive(:upload_v3).with('https://app.testfairy.com', @tmp_ipa, 'abc123', hash_including(team_id: '42'), nil)
+                                             .and_return(double(status: 201, body: { 'status' => 'ok', 'build' => { 'id' => 7 } }))
+
+        action.run(config(team_id: 42))
+      end
+
+      it 'uploads :legacy through /api/upload with the key in the body, and warns about the params MAD ignores' do
+        allow(Fastlane::Helper).to receive(:test?).and_return(false)
+        expect(action).not_to receive(:upload_v3)
+        expect(FastlaneCore::UI).to receive(:important).with(/ignores `metrics`/)
+        expect(action).to receive(:upload_build).with('https://app.testfairy.com', @tmp_ipa, hash_including(api_key: 'abc123'), nil)
+                                                .and_return(double(status: 200, body: { 'status' => 'ok', 'build_id' => '7' }))
+
+        expect(action.run(config(api_version: :legacy, metrics: [:cpu]))).to eq('status' => 'ok', 'build_id' => '7')
+      end
+
+      it 'keeps the 2.x error keys next to the v3 ones in lane_context' do
+        allow(Fastlane::Helper).to receive(:test?).and_return(false)
+        allow(action).to receive(:upload_v3).and_return(double(status: 400, body: { 'error' => 'Unknown team_id.', 'error_code' => 'unknown_team' }))
+
+        expect { action.run(config(team_id: 42)) }.to raise_error(FastlaneCore::Interface::FastlaneError)
+        expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR])
+          .to eq('status' => 'fail', 'code' => 'unknown_team', 'message' => 'Unknown team_id.', 'error' => 'Unknown team_id.', 'error_code' => 'unknown_team')
+      end
+
+      it 'warns about build_groups names that matched no group' do
+        allow(Fastlane::Helper).to receive(:test?).and_return(false)
+        allow(action).to receive(:upload_v3).and_return(double(status: 201, body: { 'status' => 'ok', 'build' => { 'id' => 7 }, 'invalid_build_groups' => ['QA Typo'] }))
+
+        expect(FastlaneCore::UI).to receive(:important).with(/No tester group matches `QA Typo`/)
+        action.run(config(team_id: 42, build_groups: ['QA Typo']))
+      end
+
+      it 'turns a body that is not JSON into an upload error' do
+        allow(Fastlane::Helper).to receive(:test?).and_return(false)
+        allow(action).to receive(:post_upload).and_raise(Faraday::ParsingError.new('unexpected token', { status: 502 }))
+
+        expect { action.run(config(team_id: 42)) }.to raise_error(FastlaneCore::Interface::FastlaneError, /HTTP 502 with a body that is not valid JSON/)
+      end
+
       it 'returns the response and keeps it in lane_context' do
         allow(Fastlane::Helper).to receive(:test?).and_return(false)
         allow(action).to receive(:upload_v3).and_return(double(status: 201, body: { 'status' => 'ok', 'build' => { 'id' => 7 } }))
@@ -444,17 +490,18 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
       end
 
       {
-        'an HTML 404 from a server without API v3' => [404, '<html><body>Not Found</body></html>', /HTTP 404: "<html><body>Not Found<\/body><\/html>"\. .*api_version: :legacy/],
+        'an HTML 404 from a server without API v3' => [404, '<html><body>Not Found</body></html>', %r{HTTP 404: "<html><body>Not Found</body></html>"\. .*api_version: :legacy}],
         'an empty 500' => [500, '', /HTTP 500: ""\z/],
         'a 502 with no body' => [502, nil, /HTTP 502: ""\z/],
-        'a 401 JSON' => [401, { 'error' => 'Invalid API key.' }, /HTTP 401: Invalid API key\.\z/]
+        'a 401 JSON' => [401, { 'error' => 'Invalid API key.' }, /HTTP 401: Invalid API key\. Use your own App Distribution API key/]
       }.each do |name, (status, body, message)|
         it "explains #{name}" do
           allow(Fastlane::Helper).to receive(:test?).and_return(false)
           allow(action).to receive(:upload_v3).and_return(double(status: status, body: body))
 
           expect { action.run(config(team_id: 42)) }.to raise_error(FastlaneCore::Interface::FastlaneError, message)
-          expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]).to eq(body)
+          expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]).to include(body.is_a?(Hash) ? body : {}) if body.is_a?(Hash)
+          expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]).to eq(body) unless body.is_a?(Hash)
         end
       end
 
@@ -472,7 +519,7 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
 
         expect { action.run(config(team_id: 42)) }
           .to raise_error(FastlaneCore::Interface::FastlaneError, /code conflict: A build with this version/)
-        expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]).to eq(body)
+        expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]).to include(body)
       end
     end
 
@@ -486,14 +533,18 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         off_the_wire = %i[api_key ipa apk upload_url timeout api_version] + action::IGNORED_BY_V3.keys
         samples = { team_id: 7, notify: 'on', landing_page_mode: 'closed', sync_to_saucelabs: 'on', upload_to_saucelabs: 'on', auto_update: 'on',
                     symbols_file: @tmp_ipa, metadata: { k: 'v' }, metrics: [:cpu], options: [:shake] }
-        bare = v3_fields
+        tmp_zip = File.join(Dir.tmpdir, 'drift.zip')
+        File.write(tmp_zip, 'zip')
 
         (action.available_options.map(&:key) - off_the_wire).each do |key|
           option = action.available_options.find { |o| o.key == key }
           value = samples.fetch(key) { option.data_type == Array ? ['QA'] : 'set-by-spec' }
+          values = key == :platform ? { platform: 'windows', ipa: tmp_zip } : { key => value }
 
-          expect(v3_fields(key => value)).not_to eq(bare), "`#{key}` changed nothing on the v3 wire"
+          expect(v3_fields(values)).not_to eq(v3_fields(values.slice(:ipa))), "`#{key}` changed nothing on the v3 wire"
         end
+      ensure
+        FileUtils.rm_f(tmp_zip) if tmp_zip
       end
 
       it 'refuses an auto_update value the server would reject, before uploading' do
@@ -614,6 +665,28 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         expect(v3_fields(tags: %w[qa nightly], metadata: { branch: 'main' })).to include(tags: 'qa,nightly', 'metadata_branch' => 'main')
       end
 
+      it 'sends platform for a .zip, where v3 reads it, and warns that a binary ignores it' do
+        tmp_zip = File.join(Dir.tmpdir, 'generic.zip')
+        File.write(tmp_zip, 'zip')
+
+        expect(v3_fields(ipa: tmp_zip, platform: 'windows')[:platform]).to eq('windows')
+        expect(FastlaneCore::UI).to receive(:important).with(/ignores `platform` for .ipa, .apk and .aab/)
+        expect(v3_fields(platform: 'windows').keys).not_to include(:platform)
+      ensure
+        FileUtils.rm_f(tmp_zip)
+      end
+
+      it 'warns when the API key would travel over http://' do
+        expect(FastlaneCore::UI).to receive(:important).with(/sent unencrypted/)
+
+        v3_fields(upload_url: 'http://your-org.testfairy.com')
+      end
+
+      it 'treats blank values as not set' do
+        expect(v3_fields(app_description: ' ', landing_page_slug: '', folder: ' / ', release_notes: '', tags: [' ', ''], build_groups: [''], metadata: {}).keys)
+          .to contain_exactly(:team_id, :release_notes)
+      end
+
       it 'warns about the params v3 ignores and leaves them off the wire' do
         action::IGNORED_BY_V3.each_key do |key|
           value = { metrics: [:cpu], options: [:shake] }.fetch(key, 'something')
@@ -705,8 +778,14 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
           'app_url' => "https://your-org.testfairy.com/install/#{token}/download", 'icon_url' => "https://your-org.testfairy.com/install/#{token}/icon",
           'build_specific_landing_page_url' => "https://your-org.testfairy.com/install/#{token}",
           'landing_page_url' => '', 'download_page_url' => '', 'community_token' => '', 'app_description' => '',
-          'tags' => ['qa'], 'metadata' => { 'branch' => 'main' }, 'landing_page_mode' => 'closed'
+          'tags' => ['qa'], 'metadata' => { 'branch' => 'main' }, 'landing_page_mode' => 'closed',
+          'options' => '', 'has_testfairy_sdk' => false, 'attachments' => nil, 'symbols_download_url' => nil
         )
+      end
+
+      it 'links the symbols download when the build has symbols' do
+        expect(action.with_legacy_keys('status' => 'ok', 'build' => build.merge('has_symbols' => true))['symbols_download_url'])
+          .to eq('https://your-org.testfairy.com/api/v3/builds/7/symbols/download')
       end
 
       it 'leaves a response without a build untouched' do
@@ -732,7 +811,12 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
 
           expect(response['build_id']).to eq('7')
           expect(response.fetch('build_id')).to eq('7')
-          expect(response.dig(:build_id)).to be_nil
+        end
+
+        it 'warns on dig too' do
+          expect(FastlaneCore::UI).to receive(:important).with('Response key `metadata` is deprecated — read `build.metadata` instead.')
+
+          expect(response.dig('metadata', 'branch')).to eq('main')
         end
 
         it 'says when a key has no v3 equivalent' do

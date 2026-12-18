@@ -18,7 +18,7 @@ Gem::Specification.new do |spec|
     'bug_tracker_uri' => 'https://github.com/saucelabs/fastlane-plugin-saucelabs_appdist/issues'
   }
 
-  spec.files         = Dir["lib/**/*"] + %w(README.md LICENSE)
+  spec.files         = Dir["lib/**/*"] + %w(README.md CHANGELOG.md LICENSE)
   spec.require_paths = ['lib']
 
   spec.required_ruby_version = '>= 2.6'

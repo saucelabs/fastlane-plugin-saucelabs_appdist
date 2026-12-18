@@ -140,13 +140,14 @@ The 2.x names keep working and print a deprecation warning. Passing an old and a
 
 ### Parameters API v3 ignores
 
-`metrics`, `options` and `custom` belonged to the TestFairy SDK, and API v3 reads the platform from the file, so `platform` is ignored too. Setting one prints a warning and the upload goes ahead without it. With `api_version: :legacy` they are sent as in 2.x.
+`metrics`, `options` and `custom` belonged to the TestFairy SDK. `platform` is read only for `.zip` uploads (for example `windows` for a generic file); for `.ipa`, `.apk` and `.aab` the platform comes from the file. Setting one where it is ignored prints a warning and the upload goes ahead without it. With `api_version: :legacy` they are sent as in 2.x.
 
 ## Upgrading from 2.x
 
 | What | 2.x | 3.0 |
 |------|-----|-----|
 | Endpoint | `/api/upload`, key in the `api_key` field | `/api/v3/builds/upload`, key in the `X-API-Key` header |
+| API key | Your own key, or a key migrated from TestFairy | Your own App Distribution key only: a migrated TestFairy key gets `HTTP 401` (it still works with `api_version: :legacy`) |
 | `team_id` | Needed only when a bundle id is on several of your teams | Required on every upload: add it to the lane |
 | Parameter names | `comment`, `folder_name`, `testers_groups`, `community_token` | `release_notes`, `folder`, `build_groups`, `landing_page_slug`; the old names warn |
 | Tester groups | Granted the build only when `notify` was on | Granted on every upload; `notify` only sends the email |
@@ -158,7 +159,7 @@ The 2.x names keep working and print a deprecation warning. Passing an old and a
 | `auto_update` set by a member | Ignored | Fails with `code auto_update_forbidden`: only account owners and org admins may set it (see Auto-update) |
 | Return value | `true`, not the response | The response hash, also in `lane_context` |
 | Response | Flat legacy response | The API v3 response plus the 2.x keys rebuilt from it; reading a 2.x key prints a deprecation warning (see Response) |
-| Errors | `{status, code, message}` | `{error, error_code}`, `{error, message}` or `{error}`; the plugin raises the code and message either way |
+| Errors | `{status, code, message}` | `{error, error_code}`, `{error, message}` or `{error}`; the plugin raises the code and message either way, and the error in `lane_context` also carries `status`, `code` and `message` |
 
 A server still running legacy TestFairy keeps the 2.x behaviour with `api_version: :legacy`.
 
@@ -243,12 +244,14 @@ Response key `build_id` is deprecated — read `build.id` instead.
 | `landing_page_url`, `download_page_url` | `build.landing_page_url` |
 | `build_specific_landing_page_url` | `build.install_url` |
 | `build_url`, `invite_testers_url`, `app_url`, `icon_url` | No equivalent; rebuilt from `build.install_url` |
+| `symbols_download_url` | `build.has_symbols`, then `GET /api/v3/builds/<id>/symbols/download` |
+| `options`, `has_testfairy_sdk`, `attachments` | No equivalent; fixed 2.x values |
 
 Differences from the 2.x keys:
 
 - `landing_page_url` and `download_page_url` are filled only when the app has a `landing_page_slug`.
 - When the app has a slug, `build_specific_landing_page_url` is `/install/<slug>?build=<id>`, and `app_url` and `icon_url` are `nil`: that link carries no build token to build them from.
-- `symbols_download_url`, `options`, `has_testfairy_sdk` and `attachments` are gone; `build.has_symbols` says whether symbols were stored.
+- `symbols_download_url` links to `GET /api/v3/builds/<id>/symbols/download` when `build.has_symbols` is true, else `null`; `options`, `has_testfairy_sdk` and `attachments` keep their fixed 2.x values (`""`, `false`, `null`).
 - `invalid_build_groups` lists `build_groups` names that matched no group. Nothing was granted to them.
 
 ## Errors
@@ -259,7 +262,7 @@ A failed upload raises a `FastlaneError` naming the API's own code and message, 
 Sauce Labs App Distribution upload failed with code conflict: A build with this version and version code already exists. Bump the version or version code, or delete the existing build first.
 ```
 
-When the server answered, its error body stays in `lane_context`, as the API sent it, so a lane can decide whether to retry. It is cleared at the start of every upload, and stays empty when the lane fails before the server answers (a missing `team_id`, an invalid option, a timeout or no connection):
+When the server answered, its error body stays in `lane_context`, as the API sent it plus the 2.x keys `status`, `code` and `message`, so a lane can decide whether to retry. It is cleared at the start of every upload, and stays empty when the lane fails before the server answers (a missing `team_id`, an invalid option, a timeout or no connection):
 
 ```ruby
 begin
@@ -277,7 +280,7 @@ Errors you are most likely to meet:
 
 | Code | Meaning |
 |------|---------|
-| HTTP 401 | Invalid API key |
+| HTTP 401 | Invalid API key. A key migrated from TestFairy works only with `api_version: :legacy`; use your own App Distribution key |
 | `unknown_team` | `team_id` is not a team of your organization |
 | `conflict` | A different file with this version and version code is already on the app: bump one of them |
 | `platform_mismatch` | The file's platform doesn't match the app's |

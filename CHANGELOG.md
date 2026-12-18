@@ -16,7 +16,7 @@ Uploads go through the App Distribution API v3 (`POST /api/v3/builds/upload`). `
 - `team_id` is required with `:v3`; the lane fails before uploading without it.
 - The 2.x names `comment`, `folder_name`, `testers_groups` and `community_token` print a deprecation warning with `:v3`.
 - `landing_page_mode` and `auto_update` are sent only when the lane sets them, so a bare upload no longer opens a closed install page.
-- `metrics`, `options`, `custom` and `platform` warn and are not sent with `:v3`.
+- `metrics`, `options` and `custom` warn and are not sent with `:v3`; `platform` is sent for `.zip` uploads only and warns for `.ipa`, `.apk` and `.aab`.
 - Errors from API v3 raise its code and message, whichever of its error shapes the server sent.
 
 ### Deprecated
@@ -28,6 +28,7 @@ Uploads go through the App Distribution API v3 (`POST /api/v3/builds/upload`). `
 | What | 2.x | 3.0 |
 |------|-----|-----|
 | Endpoint | `/api/upload`, key in the `api_key` field | `/api/v3/builds/upload`, key in the `X-API-Key` header |
+| API key | Your own key, or a key migrated from TestFairy | Your own App Distribution key only: a migrated TestFairy key gets `HTTP 401` (it still works with `api_version: :legacy`) |
 | `team_id` | Needed only when a bundle id is on several of your teams | Required on every upload: add it to the lane |
 | Parameter names | `comment`, `folder_name`, `testers_groups`, `community_token` | `release_notes`, `folder`, `build_groups`, `landing_page_slug`; the old names warn |
 | Tester groups | Granted the build only when `notify` was on | Granted on every upload; `notify` only sends the email |
@@ -39,4 +40,4 @@ Uploads go through the App Distribution API v3 (`POST /api/v3/builds/upload`). `
 | `auto_update` set by a member | Ignored | Fails with `code auto_update_forbidden`: only account owners and org admins may set it (see README, Auto-update) |
 | Return value | `true`, not the response | The response hash, also in `lane_context` |
 | Response | Flat legacy response | The API v3 response plus the 2.x keys rebuilt from it; reading a 2.x key prints a deprecation warning; `app_url` and `icon_url` are `nil` for an app with a slug |
-| Errors | `{status, code, message}` | `{error, error_code}`, `{error, message}` or `{error}`; the plugin raises the code and message either way |
+| Errors | `{status, code, message}` | `{error, error_code}`, `{error, message}` or `{error}`; the plugin raises the code and message either way, and the error in `lane_context` also carries `status`, `code` and `message` |
