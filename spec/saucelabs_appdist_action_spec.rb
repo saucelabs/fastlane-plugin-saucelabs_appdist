@@ -50,17 +50,23 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         end").runner.execute(:test)
       end.to raise_error(FastlaneCore::Interface::FastlaneError, "No ipa or apk were given")
     end
-
-    it 'accepts team_id from a lane' do
-      result = Fastlane::FastFile.new.parse("lane :test do
-        saucelabs_appdist(api_key: 'abc123', ipa: '#{@tmp_ipa}', team_id: 42)
-      end").runner.execute(:test)
-
-      expect(result).to eq(@tmp_ipa)
-    end
   end
 
   describe '#client_options' do
+    it 'sends a full 2.x lane exactly as plugin 2.1.1 did' do
+      allow(FastlaneCore::UI).to receive(:important)
+      lane = { api_version: :legacy, team_id: 42, comment: 'notes', folder_name: 'ios / pay', testers_groups: %w[QA Beta], tags: %w[a b],
+               metadata: { branch: 'main' }, landing_page_slug: 'my-app-beta', landing_page_mode: 'closed', notify: 'on', sync_to_saucelabs: 'on',
+               app_description: 'd', auto_update: 'on', metrics: [:cpu, :phone_signal], options: [:video_only_wifi], custom: 'c', platform: 'ios' }
+
+      expect(fields(lane).transform_keys(&:to_s)).to eq(
+        'api_key' => 'abc123', 'apk' => nil, 'app_description' => 'd', 'auto-update' => 'on', 'comment' => 'notes', 'community_token' => 'my-app-beta',
+        'custom' => 'c', 'folder_name' => 'ios / pay', 'ipa' => @tmp_ipa, 'landing_page_mode' => 'closed', 'landing_page_slug' => 'my-app-beta',
+        'metadata_branch' => 'main', 'metrics' => 'cpu,phone-signal', 'notify' => 'on', 'options' => 'video-only-wifi', 'platform' => 'ios',
+        'symbols_file' => nil, 'sync_to_saucelabs' => 'on', 'tags' => 'a,b', 'team_id' => '42', 'testers_groups' => 'QA,Beta', 'upload_to_saucelabs' => 'on'
+      )
+    end
+
     it 'maps every declared option' do
       expect { fields }.not_to raise_error
     end
@@ -417,6 +423,48 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
         expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE]).to eq(result)
       end
 
+      it 'clears the previous upload\'s response and error before it starts' do
+        Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR] = { 'error' => 'conflict' }
+        Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE] = { 'status' => 'ok' }
+
+        expect { action.run(config) }.to raise_error(FastlaneCore::Interface::FastlaneError, /`team_id` is required/)
+        expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]).to be_nil
+        expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE]).to be_nil
+      end
+
+      it 'reads team_id and api_version from their env vars' do
+        ENV['FL_SAUCELABS_APPDIST_TEAM_ID'] = '7'
+        ENV['FL_SAUCELABS_APPDIST_API_VERSION'] = 'legacy'
+        expect(action.v3?(config)).to be(false)
+        ENV['FL_SAUCELABS_APPDIST_API_VERSION'] = 'v3'
+        expect(action.v3_options(config)[:team_id]).to eq('7')
+      ensure
+        ENV.delete('FL_SAUCELABS_APPDIST_TEAM_ID')
+        ENV.delete('FL_SAUCELABS_APPDIST_API_VERSION')
+      end
+
+      {
+        'an HTML 404 from a server without API v3' => [404, '<html><body>Not Found</body></html>', /HTTP 404: "<html><body>Not Found<\/body><\/html>"\. .*api_version: :legacy/],
+        'an empty 500' => [500, '', /HTTP 500: ""\z/],
+        'a 502 with no body' => [502, nil, /HTTP 502: ""\z/],
+        'a 401 JSON' => [401, { 'error' => 'Invalid API key.' }, /HTTP 401: Invalid API key\.\z/]
+      }.each do |name, (status, body, message)|
+        it "explains #{name}" do
+          allow(Fastlane::Helper).to receive(:test?).and_return(false)
+          allow(action).to receive(:upload_v3).and_return(double(status: status, body: body))
+
+          expect { action.run(config(team_id: 42)) }.to raise_error(FastlaneCore::Interface::FastlaneError, message)
+          expect(Fastlane::Actions.lane_context[Fastlane::Actions::SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]).to eq(body)
+        end
+      end
+
+      it 'caps a long HTML error page' do
+        allow(Fastlane::Helper).to receive(:test?).and_return(false)
+        allow(action).to receive(:upload_v3).and_return(double(status: 503, body: "<html>#{'x' * 5000}</html>"))
+
+        expect { action.run(config(team_id: 42)) }.to raise_error(FastlaneCore::Interface::FastlaneError) { |e| expect(e.message.length).to be < 320 }
+      end
+
       it 'raises the v3 error code and message' do
         allow(Fastlane::Helper).to receive(:test?).and_return(false)
         body = { 'error' => 'conflict', 'message' => 'A build with this version and version code already exists.', 'existing_build_id' => 9 }
@@ -431,6 +479,47 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
     describe '#v3_options' do
       it 'maps every declared option' do
         expect { v3_fields }.not_to raise_error
+      end
+
+      it 'puts every option on the wire, or names it as one that never is' do
+        allow(FastlaneCore::UI).to receive(:important)
+        off_the_wire = %i[api_key ipa apk upload_url timeout api_version] + action::IGNORED_BY_V3.keys
+        samples = { team_id: 7, notify: 'on', landing_page_mode: 'closed', sync_to_saucelabs: 'on', upload_to_saucelabs: 'on', auto_update: 'on',
+                    symbols_file: @tmp_ipa, metadata: { k: 'v' }, metrics: [:cpu], options: [:shake] }
+        bare = v3_fields
+
+        (action.available_options.map(&:key) - off_the_wire).each do |key|
+          option = action.available_options.find { |o| o.key == key }
+          value = samples.fetch(key) { option.data_type == Array ? ['QA'] : 'set-by-spec' }
+
+          expect(v3_fields(key => value)).not_to eq(bare), "`#{key}` changed nothing on the v3 wire"
+        end
+      end
+
+      it 'refuses an auto_update value the server would reject, before uploading' do
+        expect { v3_fields(auto_update: 'yes') }.to raise_error(FastlaneCore::Interface::FastlaneError, /auto_update value can only be on or off/)
+        %w[on off true false 1 0 ON].each { |value| expect(v3_fields(auto_update: value)[:auto_update]).to eq(value) }
+      end
+
+      it 'refuses `none` beside other build_groups, as the server does' do
+        expect { v3_fields(build_groups: %w[none all]) }.to raise_error(FastlaneCore::Interface::FastlaneError, /`none` .* only entry/)
+        expect(v3_fields(build_groups: %w[none])[:build_groups]).to eq('none')
+      end
+
+      it 'treats folder names that clean up to the same folder as one' do
+        allow(FastlaneCore::UI).to receive(:important)
+
+        expect(v3_fields(folder_name: 'ios', folder: ' ios/ ')[:folder]).to eq('ios')
+      end
+
+      it 'says when a contradicting value came from an env var' do
+        allow(FastlaneCore::UI).to receive(:important)
+        ENV['FL_SAUCELABS_APPDIST_COMMENT'] = 'from ci'
+
+        expect { v3_fields(release_notes: 'from lane') }
+          .to raise_error(FastlaneCore::Interface::FastlaneError, /`comment: "from ci"` \(from FL_SAUCELABS_APPDIST_COMMENT\) contradicts `release_notes: "from lane"`/)
+      ensure
+        ENV.delete('FL_SAUCELABS_APPDIST_COMMENT')
       end
 
       it 'refuses an option it has no mapping for' do
@@ -556,12 +645,31 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
           connection
         end
 
-        action.upload_v3('https://your-org.testfairy.com', @tmp_ipa, 'abc123', { team_id: '42' }, 30)
+        action.upload_v3('https://your-org.testfairy.com', @tmp_ipa, "abc123\n", { team_id: '42' }, 30)
 
         expect(posted.path).to eq('/api/v3/builds/upload')
         expect(posted.headers['X-API-Key']).to eq('abc123')
         expect(posted.body.keys).not_to include(:api_key)
         expect(posted.body[:file]).to be_a(Faraday::Multipart::FilePart)
+      end
+    end
+
+    describe 'redirects' do
+      def redirected_headers(from, to)
+        old_env = Faraday::Env.from(url: URI(from), request_headers: { 'X-API-Key' => 'abc123' })
+        new_env = Faraday::Env.from(url: URI(to), request_headers: { 'X-API-Key' => 'abc123' })
+        action.send(:drop_api_key_on_other_host, old_env, new_env)
+        new_env[:request_headers]
+      end
+
+      it 'drops the API key when a redirect leaves the host' do
+        expect(redirected_headers('https://your-org.testfairy.com/api/v3/builds/upload', 'https://elsewhere.example/x')).not_to include('X-API-Key')
+        expect(redirected_headers('https://your-org.testfairy.com/a', 'http://your-org.testfairy.com/a')).not_to include('X-API-Key')
+        expect(redirected_headers('https://your-org.testfairy.com/a', 'https://your-org.testfairy.com:8443/a')).not_to include('X-API-Key')
+      end
+
+      it 'keeps the API key on a redirect within the same host' do
+        expect(redirected_headers('https://your-org.testfairy.com/a', 'https://your-org.testfairy.com/b')).to include('X-API-Key' => 'abc123')
       end
     end
 
@@ -599,6 +707,10 @@ describe Fastlane::Actions::SaucelabsAppdistAction do
           'landing_page_url' => '', 'download_page_url' => '', 'community_token' => '', 'app_description' => '',
           'tags' => ['qa'], 'metadata' => { 'branch' => 'main' }, 'landing_page_mode' => 'closed'
         )
+      end
+
+      it 'leaves a response without a build untouched' do
+        expect(action.with_legacy_keys('status' => 'ok')).to eq('status' => 'ok')
       end
 
       it 'takes the landing page from the slug and leaves token-only links empty' do

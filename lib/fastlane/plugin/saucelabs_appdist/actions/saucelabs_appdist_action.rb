@@ -29,10 +29,13 @@ module Fastlane
         community_token: :landing_page_slug
       }.freeze
 
+      METRICS_IGNORED = 'Session metrics came from the TestFairy SDK, which Mobile App Distribution does not ship.'.freeze
+      OPTIONS_IGNORED = 'Session options came from the TestFairy SDK, which Mobile App Distribution does not ship.'.freeze
+
       # v3 reads none of these
       IGNORED_BY_V3 = {
-        metrics: 'Session metrics came from the TestFairy SDK, which Mobile App Distribution does not ship.',
-        options: 'Session options came from the TestFairy SDK, which Mobile App Distribution does not ship.',
+        metrics: METRICS_IGNORED,
+        options: OPTIONS_IGNORED,
         custom: 'No equivalent.',
         platform: 'It reads the platform from the uploaded file.'
       }.freeze
@@ -44,13 +47,15 @@ module Fastlane
       ] + RENAMED_PARAMS.keys + RENAMED_PARAMS.values + LOCAL_ONLY_PARAMS + IGNORED_BY_V3.keys).uniq.freeze
 
       V3_UPLOAD_PATH = '/api/v3/builds/upload'.freeze
+      V3_API_KEY_HEADER = 'X-API-Key'.freeze
+      AUTO_UPDATE_VALUES = %w[on off true false 1 0].freeze
 
       # Mobile App Distribution ignores these. Legacy TestFairy servers still
       # read them, so they stay on the wire and only warn.
       IGNORED_BY_APPDIST = {
         app_description: 'Set the landing page description from the dashboard.',
-        metrics: 'Session metrics came from the TestFairy SDK, which Mobile App Distribution does not ship.',
-        options: 'Session options came from the TestFairy SDK, which Mobile App Distribution does not ship.',
+        metrics: METRICS_IGNORED,
+        options: OPTIONS_IGNORED,
         custom: 'No equivalent.',
         auto_update: 'No equivalent.'
       }.freeze
@@ -62,7 +67,7 @@ module Fastlane
       end
 
       def self.upload_v3(upload_url, path, api_key, options, timeout)
-        post_upload(upload_url, V3_UPLOAD_PATH, path, options, timeout) { |req| req.headers['X-API-Key'] = api_key.to_s }
+        post_upload(upload_url, V3_UPLOAD_PATH, path, options, timeout) { |req| req.headers[V3_API_KEY_HEADER] = api_key.to_s.strip }
       end
 
       def self.post_upload(upload_url, endpoint, path, options, timeout)
@@ -78,7 +83,7 @@ module Fastlane
           builder.request(:url_encoded)
           builder.request(:retry, max: 3, interval: 5)
           builder.response(:json, content_type: /\bjson$/)
-          builder.response(:follow_redirects)
+          builder.response(:follow_redirects, callback: method(:drop_api_key_on_other_host))
           builder.adapter(:net_http)
         end
 
@@ -102,8 +107,20 @@ module Fastlane
       end
       private_class_method :post_upload
 
+      # keep the key on the host it was meant for
+      def self.drop_api_key_on_other_host(old_env, new_env)
+        from = old_env[:url]
+        to = new_env[:url]
+        return if [from.scheme, from.host, from.port] == [to.scheme, to.host, to.port]
+
+        new_env[:request_headers].delete(V3_API_KEY_HEADER)
+      end
+      private_class_method :drop_api_key_on_other_host
+
       def self.run(params)
         UI.success('Starting with ipa upload to Sauce Labs App Distribution...')
+        Actions.lane_context.delete(SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE)
+        Actions.lane_context.delete(SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR)
 
         path = params[:ipa] || params[:apk]
         UI.user_error!("No ipa or apk were given") unless path
@@ -126,7 +143,7 @@ module Fastlane
                    else
                      upload_build(params[:upload_url], path, upload_options, params[:timeout])
                    end
-        UI.user_error!(upload_error_message(response)) unless parse_response(response, api_v3: v3)
+        UI.user_error!(upload_error_message(response, api_v3: v3)) unless parse_response(response, api_v3: v3)
 
         result = Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_RESPONSE]
         UI.success("Build successfully uploaded to Sauce Labs App Distribution.")
@@ -138,7 +155,7 @@ module Fastlane
         params[:api_version].to_s.to_sym == :v3
       end
 
-      # Build the v3 upload fields: v3 names, sent only when the lane set them.
+      # v3 upload fields, under their v3 names
       def self.v3_options(params, given = provided_keys(params))
         unknown = params.all_keys - V3_PARAMS
         UI.user_error!("Unknown parameter: #{unknown.first}") unless unknown.empty?
@@ -157,13 +174,14 @@ module Fastlane
         notes = renamed_value(params, :comment, :release_notes, given).to_s
         options[:release_notes] = notes.gsub('\n', "\n") unless notes.empty?
 
-        folder = normalized_folder(renamed_value(params, :folder_name, :folder, given))
+        folder = normalized_folder(renamed_value(params, :folder_name, :folder, given) { |value| normalized_folder(value) })
         options[:folder] = folder if folder
 
         tags = Array(params[:tags]).map(&:to_s).map(&:strip).reject(&:empty?)
         options[:tags] = tags.join(',') unless tags.empty?
 
         groups = Array(renamed_value(params, :testers_groups, :build_groups, given)).map(&:to_s).map(&:strip).reject(&:empty?)
+        UI.user_error!('`none` removes the groups granted this build, so it must be the only entry in `build_groups`.') if groups.include?('none') && groups.size > 1
         options[:allow_all_testers_to_build] = 'on' if groups.include?('all')
         groups -= ['all']
         options[:build_groups] = groups.join(',') unless groups.empty?
@@ -175,20 +193,34 @@ module Fastlane
         options[:landing_page_slug] = slug unless slug.empty?
         options[:landing_page_mode] = params[:landing_page_mode] if provided?(params, :landing_page_mode, given)
         options[:app_description] = params[:app_description] unless params[:app_description].to_s.empty?
-        options[:auto_update] = params[:auto_update] if provided?(params, :auto_update, given)
+        if provided?(params, :auto_update, given)
+          UI.user_error!("The auto_update value can only be on or off, not `#{params[:auto_update]}`") unless AUTO_UPDATE_VALUES.include?(params[:auto_update].to_s.downcase)
+          options[:auto_update] = params[:auto_update]
+        end
         options[:symbols_file] = params[:symbols_file] if params[:symbols_file]
 
         options.merge(metadata_fields(params[:metadata]))
       end
 
       # The 2.x name or its 3.0 rename, whichever the lane set
-      def self.renamed_value(params, old_key, new_key, given = provided_keys(params))
+      def self.renamed_value(params, old_key, new_key, given = provided_keys(params), &normalize)
         legacy = provided?(params, old_key, given) ? params[old_key] : nil
         current = provided?(params, new_key, given) ? params[new_key] : nil
+        normalize ||= ->(value) { value }
 
-        UI.user_error!("`#{old_key}: #{legacy.inspect}` contradicts `#{new_key}: #{current.inspect}`. Keep `#{new_key}`.") if legacy && current && legacy != current
+        if legacy && current && normalize.call(legacy) != normalize.call(current)
+          UI.user_error!("`#{old_key}: #{legacy.inspect}`#{env_source(params, old_key)} contradicts `#{new_key}: #{current.inspect}`#{env_source(params, new_key)}. Keep `#{new_key}`.")
+        end
 
         current || legacy || params[old_key]
+      end
+
+      # " (from FL_…)" when the value came from the option's env var
+      def self.env_source(params, key)
+        return '' if params._values.key?(key)
+
+        option = available_options.find { |o| o.key == key }
+        option&.env_name ? " (from #{option.env_name})" : ''
       end
 
       def self.warn_renamed_params(params, given = provided_keys(params))
@@ -363,7 +395,7 @@ module Fastlane
 
       # Surface the API's own code and message so a lane can act on them, and
       # keep the whole envelope in lane_context for retry logic.
-      def self.upload_error_message(response)
+      def self.upload_error_message(response, api_v3: false)
         body = response.body
         Actions.lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR] = body
 
@@ -375,7 +407,14 @@ module Fastlane
           return "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{message}" if message
         end
 
-        "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{body.inspect}"
+        return "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{body.inspect}" unless api_v3
+
+        message = "Sauce Labs App Distribution upload failed with HTTP #{response.status}: #{body.to_s.strip[0, 200].inspect}"
+        response.status == 404 ? "#{message}. #{upload_url_hint}" : message
+      end
+
+      def self.upload_url_hint
+        "This server has no #{V3_UPLOAD_PATH}: check that `upload_url` is your App Distribution host, or set `api_version: :legacy` for a server still running legacy TestFairy."
       end
 
       def self.parse_response(response, api_v3: false)
@@ -571,7 +610,7 @@ module Fastlane
           FastlaneCore::ConfigItem.new(key: :release_notes,
                                        optional: true,
                                        env_name: 'FL_SAUCELABS_APPDIST_RELEASE_NOTES',
-                                       description: 'Release notes for this upload, added to email notifications',
+                                       description: "Release notes for this upload, added to email notifications. Without it (and without `comment`) 'No comment provided' is sent",
                                        default_value: ''),
           FastlaneCore::ConfigItem.new(key: :comment,
                                        optional: true,

@@ -116,7 +116,7 @@ It only applies when your organization has SDK data enabled, and never to `.zip`
 | `tags` | Tags for the build | `[]` |
 | `metadata` | Key-value pairs stored on the build, returned under `metadata` | `{}` |
 | `build_groups` | Tester groups granted this build. `all` gives every tester of the organization access | `[]` |
-| `notify` | Email the build's testers (`on`/`off`/`1`/`0`) | `off` |
+| `notify` | Email the build's testers (`on`/`off`/`1`/`0`): everyone who can install the build, not only the groups in `build_groups` | `off` |
 | `landing_page_slug` | Custom URL token for the app's install page, served at `/install/<slug>` | — |
 | `landing_page_mode` | Install page visibility (`open`/`closed`). Not sent unless set, so the page keeps its mode | — |
 | `app_description` | Description on the app's install page. Not sent when blank | — |
@@ -256,27 +256,29 @@ Differences from the 2.x keys:
 A failed upload raises a `FastlaneError` naming the API's own code and message, for example:
 
 ```
-Sauce Labs App Distribution upload failed with code team_id_required: team_id is required (or pass project_id to target an existing app).
+Sauce Labs App Distribution upload failed with code conflict: A build with this version and version code already exists. Bump the version or version code, or delete the existing build first.
 ```
 
-The full error envelope stays in `lane_context`, as the API sent it, so a lane can decide whether to retry:
+When the server answered, its error body stays in `lane_context`, as the API sent it, so a lane can decide whether to retry. It is cleared at the start of every upload, and stays empty when the lane fails before the server answers (a missing `team_id`, an invalid option, a timeout or no connection):
 
 ```ruby
 begin
   saucelabs_appdist(api_key: "...", ipa: "./app.ipa", team_id: 42)
 rescue FastlaneCore::Interface::FastlaneError
   error = lane_context[SharedValues::SAUCELABS_APPDIST_UPLOAD_ERROR]
-  UI.message("#{error['error_code'] || error['error']}: #{error['message'] || error['error']}")
+  UI.message("#{error['error_code'] || error['error']}: #{error['message'] || error['error']}") if error.is_a?(Hash)
   raise
 end
 ```
+
+A `404` with an HTML page usually means `upload_url` is not an App Distribution host, or the server still runs legacy TestFairy and needs `api_version: :legacy`; the error says so.
 
 Errors you are most likely to meet:
 
 | Code | Meaning |
 |------|---------|
 | HTTP 401 | Invalid API key |
-| `team_id_required` / `unknown_team` | `team_id` missing, or not a team of your organization |
+| `unknown_team` | `team_id` is not a team of your organization |
 | `conflict` | A different file with this version and version code is already on the app: bump one of them |
 | `platform_mismatch` | The file's platform doesn't match the app's |
 | `metadata_required` | The file's bundle id could not be read |
